@@ -1,0 +1,10 @@
+# 脱敏示例配置（仅作格式演示，无真实节点信息）
+proxies:
+  - name: "Example-HK-01"
+    type: http
+    server: 198.51.100.10
+    port: 8080
+  - name: "Example-JP-02"
+    type: socks5
+    server: 198.51.100.20
+    port: 1080

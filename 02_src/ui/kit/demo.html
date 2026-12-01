@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UIKit 桌面端组件速查与预览</title>
+  <link rel="stylesheet" href="./kit.css" />
+  <style>
+    .demo-shell { max-width: 980px; margin: 0 auto; padding: 20px 24px 48px; display: flex; flex-direction: column; gap: 18px; }
+    .demo-topbar { position: sticky; top: 12px; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 18px; border-radius: var(--radius-card); background: var(--bg-surface); border: 1px solid var(--border-card); box-shadow: var(--shadow-card); backdrop-filter: blur(24px) saturate(160%); }
+    .demo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .demo-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .demo-title { margin: 0 0 12px; font-size: 16px; font-weight: 700; }
+    .demo-muted { font-size: 12px; color: var(--text-muted); }
+    @media (max-width: 760px) { .demo-grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="demo-shell">
+    <header class="demo-topbar">
+      <div>
+        <strong>Modern Desktop UI Kit</strong>
+        <div class="demo-muted">零构建 · 原生 CSS + 原生交互标签</div>
+      </div>
+      <div class="demo-row">
+        <button class="ui-icon-btn" id="btn-popover" type="button" popovertarget="demo-menu">弹出菜单</button>
+        <button class="ui-icon-btn" id="btn-theme" type="button">切换深浅色</button>
+      </div>
+    </header>
+
+    <div popover id="demo-menu" class="ui-popover">
+      <button class="ui-menu-item" type="button" onclick="UIKit.toast('已选择：刷新配置')">刷新配置</button>
+      <button class="ui-menu-item" type="button" onclick="UIKit.toast('已选择：导出设置')">导出设置</button>
+    </div>
+
+    <div class="ui-banner" id="demo-banner">
+      <div class="ui-banner-content">这是一条告警提示横幅（支持关闭与焦点环导航）。</div>
+      <button class="ui-banner-close" type="button" onclick="document.getElementById('demo-banner').classList.add('hidden')">关闭</button>
+    </div>
+
+    <div class="demo-grid">
+      <section class="ui-card">
+        <h2 class="demo-title">表单与分段控件</h2>
+        <div class="ui-field" style="margin-bottom: 14px;">
+          <label class="ui-label" for="demo-input">节点筛选输入</label>
+          <div class="ui-input-shell">
+            <input id="demo-input" class="ui-input" type="text" placeholder="输入关键词..." />
+            <button class="ui-input-clear" type="button" onclick="document.getElementById('demo-input').value=''">清除</button>
+          </div>
+        </div>
+        <div class="ui-field" style="margin-bottom: 14px;">
+          <span class="ui-label">分段选择器</span>
+          <div class="ui-seg" id="demo-seg">
+            <button class="ui-seg-btn active" type="button">默认</button>
+            <button class="ui-seg-btn" type="button">均衡</button>
+            <button class="ui-seg-btn" type="button">极速</button>
+          </div>
+        </div>
+        <div class="ui-field">
+          <span class="ui-label">原生滑块（Range Slider）</span>
+          <input class="ui-slider" type="range" min="1" max="100" value="45" />
+        </div>
+      </section>
+
+      <section class="ui-card">
+        <h2 class="demo-title">Preference 分组列表与开关</h2>
+        <div class="ui-group" style="margin-bottom: 14px;">
+          <div class="ui-group-item">
+            <span>自动检测核心</span>
+            <span class="demo-muted">已启用</span>
+          </div>
+          <label class="ui-group-item" style="cursor: pointer;">
+            <span>后台静默刷新</span>
+            <input type="checkbox" class="ui-switch-input" checked />
+            <span class="ui-switch-track"><span class="ui-switch-thumb"></span></span>
+          </label>
+          <div class="ui-group-item">
+            <span>原生弹窗演示</span>
+            <button class="ui-btn-secondary" style="height: 32px; padding: 0 12px;" type="button" onclick="document.getElementById('demo-dialog').showModal()">打开 Dialog</button>
+          </div>
+        </div>
+        <div class="demo-row">
+          <button class="ui-btn-primary" type="button" onclick="UIKit.toast('操作已执行')">主操作按钮</button>
+          <button class="ui-btn-secondary" type="button" onclick="UIKit.toast('次要动作反馈')">次要按钮</button>
+        </div>
+      </section>
+    </div>
+
+    <dialog id="demo-dialog" class="ui-dialog">
+      <h3 style="margin: 0 0 8px;">原生 &lt;dialog&gt; 弹窗</h3>
+      <p class="demo-muted" style="margin: 0 0 18px; font-size: 13px;">自带毛玻璃遮罩、ESC 关闭与焦点锁定，无需额外 JS 库。</p>
+      <div class="demo-row" style="justify-content: flex-end;">
+        <button class="ui-btn-secondary" style="height: 38px;" type="button" onclick="document.getElementById('demo-dialog').close()">取消</button>
+        <button class="ui-btn-primary" style="flex: 0 0 auto; min-width: 96px; height: 38px;" type="button" onclick="document.getElementById('demo-dialog').close(); UIKit.toast('已确认')">确认</button>
+      </div>
+    </dialog>
+  </div>
+
+  <script src="./kit.js"></script>
+  <script>
+    UIKit.initTheme();
+    document.getElementById("btn-theme").addEventListener("click", () => UIKit.toggleTheme());
+    document.getElementById("demo-seg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".ui-seg-btn");
+      if (!btn) return;
+      document.querySelectorAll("#demo-seg .ui-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+    });
+  </script>
+</body>
+</html>
