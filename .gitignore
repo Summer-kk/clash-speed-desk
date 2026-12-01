@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.spec
+01_inputs/temp_*.yaml
+04_delivery/speedtest_report.md
+99_archive/
+.env
+*.db

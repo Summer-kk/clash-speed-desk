@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clash 带宽测速</title>
+  <link rel="stylesheet" href="/kit/kit.css" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+    <div class="ambient-orb orb-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- 顶部悬浮玻璃导航栏与顶部 -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-title">Clash 带宽测速</h1>
+          <span class="env-badge" id="env-badge">正在检测本地核心...</span>
+        </div>
+      </div>
+
+      <!-- 顶部动态状态胶囊 -->
+      <div class="status-capsule" id="status-capsule" data-phase="idle" role="status" aria-live="polite">
+        <div class="island-main">
+          <span class="island-dot" id="island-dot"></span>
+          <span class="island-label" id="island-label">就绪</span>
+          <span class="island-percent" id="island-percent">0%</span>
+        </div>
+        <div class="island-progress-track">
+          <div class="island-progress-fill" id="island-progress-fill"></div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="icon-pill-btn" id="btn-refresh-env" type="button" title="重新扫描 Clash Verge 节点">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+          <span>刷新节点</span>
+        </button>
+        <button class="icon-pill-btn" id="btn-theme" type="button" title="切换浅色 / 深色主题">
+          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <span id="theme-label">深色</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- 告警与提示横幅 -->
+    <div class="alert-banner hidden" id="alert-banner" role="alert">
+      <div class="alert-content">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        </svg>
+        <span id="alert-text"></span>
+      </div>
+      <button class="alert-close" id="btn-alert-close" type="button" aria-label="关闭提示">关闭</button>
+    </div>
+
+    <!-- 主内容 Bento 双栏网格 -->
+    <main class="main-content">
+      <section class="bento-grid">
+        <!-- 左栏：实时带宽遥测与控制 -->
+        <article class="glass-card telemetry-card">
+          <div class="card-header">
+            <div class="card-title-wrap">
+              <span class="card-eyebrow">真实下行吞吐量</span>
+              <h2 class="card-title">实时下载速率</h2>
+            </div>
+            <span class="node-pill" id="live-node-pill">等待开始</span>
+          </div>
+
+          <div class="speed-hero">
+            <div class="speed-primary">
+              <span class="speed-value" id="live-speed-mbs">0.00</span>
+              <span class="speed-unit">MB/s</span>
+            </div>
+            <div class="speed-secondary">
+              <span id="live-speed-mbps">0.00 Mbps</span>
+              <span class="dot-sep">·</span>
+              <span id="live-phase-text">空闲就绪</span>
+            </div>
+          </div>
+
+          <div class="live-metrics-strip">
+            <div class="metric-chip">
+              <span class="metric-chip-label">首包 TTFB</span>
+              <span class="metric-chip-value" id="live-ttfb">-- ms</span>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-chip-label">当前传输</span>
+              <span class="metric-chip-value" id="live-bytes">0.0 / 0.0 MB</span>
+            </div>
+            <div class="metric-chip">
+              <span class="metric-chip-label">进度</span>
+              <span class="metric-chip-value" id="live-progress">0 / 0</span>
+            </div>
+          </div>
+
+          <div class="chart-panel">
+            <div class="chart-header">
+              <span class="chart-title">实时速率波形</span>
+              <span class="chart-peak" id="chart-peak">峰值 0.00 MB/s</span>
+            </div>
+            <div class="chart-canvas-wrap">
+              <canvas id="speed-chart"></canvas>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button class="btn-primary-pill" id="btn-primary" type="button">
+              <svg class="btn-icon-play" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <path d="M8 5.14v14l11-7-11-7z" />
+              </svg>
+              <svg class="btn-icon-stop" viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
+                <rect x="6" y="6" width="12" height="12" rx="2" />
+              </svg>
+              <span id="btn-primary-text">开始测速</span>
+            </button>
+            <button class="btn-secondary-pill" id="btn-export" type="button" disabled>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span>导出报告</span>
+            </button>
+            <button class="btn-secondary-pill" id="btn-reset" type="button" disabled>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                <path d="M10 11v6M14 11v6" />
+              </svg>
+              <span>清空结果</span>
+            </button>
+          </div>
+        </article>
+
+        <!-- 右栏：参数配置与统计四宫格 -->
+        <div class="right-column">
+          <article class="glass-card controls-card">
+            <div class="card-header compact">
+              <div class="card-title-wrap">
+                <span class="card-eyebrow">独立隔离核心测试</span>
+                <h2 class="card-title">测试参数与筛选</h2>
+              </div>
+              <span class="hint-tag">修改参数自动清理旧结果</span>
+            </div>
+
+            <div class="control-stack">
+              <div class="field-group">
+                <span class="field-label">配置来源</span>
+                <div class="segmented-control compact-seg" id="seg-source-type" role="group" aria-label="配置来源">
+                  <button type="button" class="seg-btn active" data-value="verge">Clash Verge</button>
+                  <button type="button" class="seg-btn" data-value="yaml">本地 YAML</button>
+                  <button type="button" class="seg-btn" data-value="url">订阅链接</button>
+                </div>
+
+                <div class="source-panel hidden" id="panel-source-yaml">
+                  <div class="drop-zone" id="yaml-drop-zone" tabindex="0">
+                    <span id="yaml-drop-text">拖拽 .yaml / .yml 文件到此处，或点击选择文件</span>
+                    <button class="mini-action-btn" id="btn-pick-yaml" type="button">选择文件</button>
+                    <input type="file" id="input-yaml-file" accept=".yaml,.yml,text/yaml" class="hidden" />
+                  </div>
+                </div>
+
+                <div class="source-panel hidden" id="panel-source-url">
+                  <div class="url-row">
+                    <div class="input-shell url-input-shell">
+                      <input
+                        id="input-sub-url"
+                        class="text-input"
+                        type="url"
+                        placeholder="粘贴 Clash YAML 订阅链接 (http/https)"
+                        autocomplete="off"
+                      />
+                    </div>
+                    <button class="mini-action-btn primary" id="btn-load-url" type="button">加载订阅</button>
+                  </div>
+                  <span class="source-note">订阅仅在本地内存解析，不写入硬盘或持久化保存。</span>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="input-filter">节点名称筛选（支持正则）</label>
+                <div class="input-shell">
+                  <svg class="input-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="8" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                  <input
+                    id="input-filter"
+                    class="text-input"
+                    type="text"
+                    placeholder="例如：日本|新加坡|香港（留空测全量）"
+                    autocomplete="off"
+                  />
+                  <button class="input-clear hidden" id="btn-clear-filter" type="button" title="清除筛选">清除</button>
+                </div>
+              </div>
+
+              <div class="segmented-row">
+                <div class="field-group">
+                  <span class="field-label">单节点测速大小</span>
+                  <div class="segmented-control" id="seg-size" role="group" aria-label="单节点测速大小">
+                    <button type="button" class="seg-btn" data-value="3">3 MB</button>
+                    <button type="button" class="seg-btn active" data-value="5">5 MB</button>
+                    <button type="button" class="seg-btn" data-value="10">10 MB</button>
+                    <button type="button" class="seg-btn" data-value="20">20 MB</button>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <span class="field-label">单节点超时上限</span>
+                  <div class="segmented-control" id="seg-timeout" role="group" aria-label="单节点超时上限">
+                    <button type="button" class="seg-btn" data-value="4">4 秒</button>
+                    <button type="button" class="seg-btn active" data-value="6">6 秒</button>
+                    <button type="button" class="seg-btn" data-value="10">10 秒</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="segmented-row">
+                <div class="field-group">
+                  <span class="field-label">初筛后测速数量</span>
+                  <div class="segmented-control" id="seg-top" role="group" aria-label="初筛后测速数量">
+                    <button type="button" class="seg-btn active" data-value="0">全部</button>
+                    <button type="button" class="seg-btn" data-value="5">Top 5</button>
+                    <button type="button" class="seg-btn" data-value="10">Top 10</button>
+                  </div>
+                </div>
+
+                <div class="field-group switch-group">
+                  <span class="field-label">测试策略</span>
+                  <label class="switch-row" for="toggle-skip-ping">
+                    <span class="switch-text">跳过 Ping 初筛</span>
+                    <input type="checkbox" id="toggle-skip-ping" class="switch-input" />
+                    <span class="switch-track" aria-hidden="true">
+                      <span class="switch-thumb"></span>
+                    </span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- 统计四宫格 -->
+          <div class="stats-bento">
+            <article class="glass-card stat-card stat-highlight">
+              <span class="stat-label">最快可用节点</span>
+              <strong class="stat-main wrap-text" id="stat-best-name">--</strong>
+              <span class="stat-sub" id="stat-best-speed">等待测速结果</span>
+            </article>
+
+            <article class="glass-card stat-card">
+              <span class="stat-label">可用 / 匹配节点</span>
+              <strong class="stat-main" id="stat-alive-ratio">0 / 0</strong>
+              <span class="stat-sub" id="stat-total-nodes">配置总节点 0</span>
+            </article>
+
+            <article class="glass-card stat-card">
+              <span class="stat-label">成功测速</span>
+              <strong class="stat-main" id="stat-success-count">0</strong>
+              <span class="stat-sub" id="stat-failed-count">异常或超时 0</span>
+            </article>
+
+            <article class="glass-card stat-card">
+              <span class="stat-label">平均下载速率</span>
+              <strong class="stat-main" id="stat-avg-mbs">0.00 MB/s</strong>
+              <span class="stat-sub" id="stat-avg-mbps">0.00 Mbps</span>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 全宽节点带宽榜单 -->
+      <section class="glass-card ranking-card">
+        <div class="ranking-header">
+          <div class="ranking-title-group">
+            <h2 class="card-title">节点带宽排行</h2>
+            <span class="count-pill" id="ranking-count">0 项</span>
+          </div>
+
+          <div class="ranking-controls">
+            <div class="segmented-control compact-seg" id="seg-status-filter" role="group" aria-label="状态过滤">
+              <button type="button" class="seg-btn active" data-value="all">全部</button>
+              <button type="button" class="seg-btn" data-value="success">仅正常</button>
+              <button type="button" class="seg-btn" data-value="other">异常与略过</button>
+            </div>
+
+            <div class="segmented-control compact-seg" id="seg-sort-by" role="group" aria-label="排序方式">
+              <button type="button" class="seg-btn active" data-value="speed">下载速度</button>
+              <button type="button" class="seg-btn" data-value="delay">Ping 延迟</button>
+              <button type="button" class="seg-btn" data-value="ttfb">首包 TTFB</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="table-wrap" id="table-wrap">
+          <table class="ranking-table">
+            <thead>
+              <tr>
+                <th class="col-rank">排名</th>
+                <th class="col-name">节点名称</th>
+                <th class="col-type">协议</th>
+                <th class="col-delay">Ping 延迟</th>
+                <th class="col-ttfb">首包 TTFB</th>
+                <th class="col-speed">真实下载速度</th>
+                <th class="col-status">状态</th>
+              </tr>
+            </thead>
+            <tbody id="ranking-tbody"></tbody>
+          </table>
+
+          <div class="empty-state" id="empty-state">
+            <p class="empty-title" id="empty-title">尚未开始测速</p>
+            <p class="empty-desc" id="empty-desc">点击左上「开始测速」，将在独立沙盒端口启动测试核心，不影响当前日常上网。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 轻量轻量 Toast -->
+  <div class="toast-stack" id="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
