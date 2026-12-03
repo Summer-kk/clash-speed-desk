@@ -63,16 +63,27 @@ def load_verge_proxies(config_dir: Optional[str] = None) -> Tuple[List[Dict[str,
     if not os.path.isfile(config_path):
         raise FileNotFoundError(f"未找到配置文件: {config_path}")
 
-    with open(config_path, "r", encoding="utf-8") as f:
-        text = f.read()
+    return load_proxies_from_file(config_path), config_path
 
-    proxies = parse_proxies_from_yaml_text(text)
-    return proxies, config_path
+
+def load_proxies_from_file(config_path: str) -> List[Dict[str, Any]]:
+    """限量读取本地配置，解析错误不回显输入。"""
+    try:
+        with open(config_path, "rb") as source:
+            raw = source.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        raise ValueError("无法读取配置文件，请检查文件及访问权限") from None
+    if len(raw) > MAX_CONFIG_BYTES:
+        raise ValueError("配置文件超过 5 MB 大小限制")
+    try:
+        return parse_proxies_from_yaml_text(raw.decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        raise ValueError("配置文件必须使用 UTF-8 编码") from None
 
 
 def parse_proxies_from_yaml_text(yaml_text: str) -> List[Dict[str, Any]]:
     """从 Clash YAML 文本中安全解析并校验代理节点列表。"""
-    if not yaml_text or not yaml_text.strip():
+    if not isinstance(yaml_text, str) or not yaml_text.strip():
         raise ValueError("YAML 配置内容为空")
 
     if len(yaml_text.encode("utf-8", errors="ignore")) > MAX_CONFIG_BYTES:
@@ -82,7 +93,9 @@ def parse_proxies_from_yaml_text(yaml_text: str) -> List[Dict[str, Any]]:
     try:
         data = yaml.load(yaml_text)
     except Exception as e:
-        raise ValueError(f"YAML 解析失败: {e}") from e
+        mark = getattr(e, "problem_mark", None)
+        location = f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark is not None else ""
+        raise ValueError(f"YAML 解析失败{location}，请检查配置格式") from None
 
     if not isinstance(data, dict):
         raise ValueError("配置格式无效：仅支持 Clash YAML 对象格式")
@@ -91,14 +104,32 @@ def parse_proxies_from_yaml_text(yaml_text: str) -> List[Dict[str, Any]]:
     if not isinstance(raw_proxies, list) or not raw_proxies:
         raise ValueError("未在配置中找到有效的 proxies 节点列表")
 
-    valid_proxies = [
-        p for p in raw_proxies
-        if isinstance(p, dict) and str(p.get("name", "")).strip() and str(p.get("type", "")).strip()
-    ]
-    if not valid_proxies:
-        raise ValueError("配置中的 proxies 均缺少必要的 name 或 type 字段")
-
-    return valid_proxies
+    names = set()
+    proxies = []
+    for index, node in enumerate(raw_proxies, 1):
+        if not isinstance(node, dict):
+            raise ValueError(f"第 {index} 个代理节点必须是对象")
+        for key in ("name", "type"):
+            value = node.get(key)
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                raise ValueError(f"第 {index} 个代理节点的 {key} 字段无效")
+        name = node["name"]
+        if name in names:
+            raise ValueError(f"第 {index} 个代理节点名称与前面的节点重复")
+        names.add(name)
+        # Mihomo 直连条目没有代理服务器，不能作为代理节点测速。
+        if node["type"] == "direct":
+            continue
+        server = node.get("server")
+        if not isinstance(server, str) or not server or server != server.strip():
+            raise ValueError(f"第 {index} 个代理节点的 server 字段无效")
+        port = node.get("port")
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError(f"第 {index} 个代理节点的 port 必须为 1 到 65535 的整数")
+        proxies.append(node)
+    if not proxies:
+        raise ValueError("配置中只有直连条目，没有代理节点")
+    return proxies
 
 
 def fetch_proxies_from_url(
@@ -107,8 +138,13 @@ def fetch_proxies_from_url(
     max_bytes: int = MAX_CONFIG_BYTES,
 ) -> List[Dict[str, Any]]:
     """从远程 HTTP/HTTPS Clash 订阅链接在内存中拉取并解析节点列表（不落盘）。"""
-    clean_url = (url or "").strip()
-    parsed = urllib.parse.urlparse(clean_url)
+    if not isinstance(url, str):
+        raise ValueError("订阅链接必须为文本")
+    clean_url = url.strip()
+    try:
+        parsed = urllib.parse.urlparse(clean_url)
+    except ValueError:
+        raise ValueError("订阅链接格式无效") from None
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
         raise ValueError("订阅链接无效：仅支持 http:// 或 https:// 协议")
 
@@ -140,5 +176,8 @@ def fetch_proxies_from_url(
         # 避免在报错中回显完整订阅链接与查询 Token
         raise ValueError(f"拉取订阅失败: {type(e).__name__}") from e
 
-    raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+    try:
+        raw_text = b"".join(chunks).decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("订阅内容必须使用 UTF-8 编码") from None
     return parse_proxies_from_yaml_text(raw_text)

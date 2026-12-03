@@ -33,7 +33,7 @@ if __name__ == "__main__":
     if "--cli" in sys.argv[1:]:
         cli_argv = [arg for arg in sys.argv[1:] if arg != "--cli"]
         sys.argv = [sys.argv[0], *cli_argv]
-        from step01_speedtest import parse_args, run_speedtest
+        from s01_speedtest import parse_args, run_speedtest
 
         cli_args = parse_args()
         run_speedtest(
@@ -42,13 +42,15 @@ if __name__ == "__main__":
             timeout_sec=cli_args.timeout,
             top_n=cli_args.top,
             skip_ping=cli_args.skip_ping,
+            strict_egress=cli_args.strict_egress,
             export_path=cli_args.export,
             config_path=cli_args.config,
             sub_url=cli_args.url,
+            overwrite=cli_args.overwrite,
         )
     else:
         desktop_args = _parse_desktop_args(sys.argv[1:])
-        from step03_desktop import launch_desktop_app
+        from s03_desktop import launch_desktop_app
 
         launch_desktop_app(
             port=desktop_args.port,

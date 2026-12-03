@@ -2,6 +2,8 @@
 
 import atexit
 import os
+import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -12,6 +14,8 @@ from typing import Any, Dict, List, Optional
 
 import requests
 from ruamel.yaml import YAML
+
+from utils import egress
 
 
 def find_free_port() -> int:
@@ -29,27 +33,35 @@ class IsolatedMihomoRunner:
         core_path: str,
         config_dir: str,
         proxies: List[Dict[str, Any]],
-        mixed_port: int = 27897,
-        controller_port: int = 29097,
-        secret: str = "speedtest-token",
+        mixed_port: Optional[int] = None,
+        controller_port: Optional[int] = None,
+        secret: Optional[str] = None,
+        *,
+        strict_egress: bool = False,
     ):
         """初始化隔离测试核心配置与清理钩子。"""
         self.core_path = core_path
         self.config_dir = config_dir
         self.proxies = proxies
-        self.mixed_port = mixed_port
-        self.controller_port = controller_port
-        self.secret = secret
+        self.strict_egress = strict_egress
+        self.mixed_port = mixed_port or find_free_port()
+        self.controller_port = controller_port or find_free_port()
+        while self.controller_port == self.mixed_port:
+            self.controller_port = find_free_port()
+        self.secret = secret or secrets.token_hex(32)
         self.proc = None
         if getattr(sys, "frozen", False):
             temp_dir = tempfile.gettempdir()
         else:
             temp_dir = os.path.abspath(
-                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "01_inputs")
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "04_runs", "speedtest", "temp")
             )
-        self.temp_config_path = os.path.abspath(
-            os.path.join(temp_dir, f"temp_mihomo_speedtest_{self.controller_port}.yaml")
-        )
+        self._temp_root = os.path.abspath(temp_dir)
+        self._work_dir = None
+        self.temp_config_path = None
+        self._interface = None
+        self._verge = None
+        self._endpoints = {}
 
         self._session = requests.Session()
         # 绕过系统代理，避免访问本地 127.0.0.1 控制接口被劫持
@@ -83,16 +95,41 @@ class IsolatedMihomoRunner:
             "external-controller": f"127.0.0.1:{self.controller_port}",
             "secret": self.secret,
             "proxies": self.proxies,
+            "bind-address": "127.0.0.1",
+            "tun": {"enable": False},
+            "dns": {"enable": False},
+            "sniffer": {"enable": False},
+            "geo-auto-update": False,
+            "profile": {"store-selected": False, "store-fake-ip": False},
         }
+        if self.strict_egress:
+            eligible = [(node, egress.node_endpoint(node)) for node in self.proxies]
+            eligible = [(node, endpoint) for node, endpoint in eligible if endpoint is not None]
+            if not eligible:
+                raise egress.PathBlocked("严格出站验证需要使用公网 IPv4 地址的独立 HTTP 或 SOCKS5 节点")
+            self._interface = egress.physical_interface()
+            self._verge = egress.read_verge_settings(self.config_dir)
+            interface_name = self._interface[0]
+            self._endpoints = {node["name"]: endpoint for node, endpoint in eligible}
+            test_config["interface-name"] = interface_name
+            test_config["proxies"] = [
+                {**node, "interface-name": interface_name, "udp": False} for node, _ in eligible
+            ]
 
-        os.makedirs(os.path.dirname(self.temp_config_path), exist_ok=True)
+        os.makedirs(self._temp_root, exist_ok=True)
+        self._work_dir = tempfile.mkdtemp(prefix="mihomo-", dir=self._temp_root)
+        self.temp_config_path = os.path.join(self._work_dir, "config.yaml")
         yaml = YAML(typ="safe")
         with open(self.temp_config_path, "w", encoding="utf-8") as f:
             yaml.dump(test_config, f)
 
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        child_env = {key: value for key, value in os.environ.items()
+                     if key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}}
         self.proc = subprocess.Popen(
-            [self.core_path, "-f", self.temp_config_path, "-d", self.config_dir],
+            [os.path.abspath(self.core_path), "-f", self.temp_config_path, "-d", self._work_dir],
+            cwd=self._work_dir,
+            env=child_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=creationflags,
@@ -110,15 +147,26 @@ class IsolatedMihomoRunner:
             try:
                 r = self._session.get(f"{self.api_url}/version", headers=self.headers, timeout=0.8)
                 if r.status_code == 200:
+                    if not self.strict_egress:
+                        return
+                    response = self._session.get(f"{self.api_url}/configs", headers=self.headers, timeout=0.8)
+                    response.raise_for_status()
+                    settings = response.json()
+                    if (settings.get("mixed-port") != self.mixed_port or settings.get("allow-lan") is not False
+                        or settings.get("interface-name") != interface_name or settings.get("tun", {}).get("enable") is not False):
+                        raise egress.PathBlocked("独立核心未确认应用隔离配置")
                     return
-            except Exception:
-                time.sleep(0.25)
+            except (requests.RequestException, ValueError):
+                pass
+            time.sleep(0.1)
 
         self.stop()
         raise TimeoutError("Mihomo core failed to start and respond within timeout.")
 
     def select_proxy(self, proxy_name: str) -> bool:
         """切换 GLOBAL 策略组到指定节点。"""
+        if self.strict_egress and proxy_name not in self._endpoints:
+            return False
         try:
             r = self._session.put(
                 f"{self.api_url}/proxies/GLOBAL",
@@ -126,7 +174,10 @@ class IsolatedMihomoRunner:
                 json={"name": proxy_name},
                 timeout=2.0,
             )
-            return r.status_code in (200, 204)
+            if r.status_code not in (200, 204):
+                return False
+            current = self._session.get(f"{self.api_url}/proxies/GLOBAL", headers=self.headers, timeout=2.0)
+            return current.status_code == 200 and current.json().get("now") == proxy_name
         except Exception:
             return False
 
@@ -137,8 +188,10 @@ class IsolatedMihomoRunner:
         timeout_ms: int = 4000,
     ) -> Optional[int]:
         """通过 Mihomo 控制接口测试节点连通延时。"""
+        if self.strict_egress and proxy_name not in self._endpoints:
+            return None
         try:
-            encoded_name = urllib.parse.quote(proxy_name)
+            encoded_name = urllib.parse.quote(proxy_name, safe="")
             params = {"url": test_url, "timeout": timeout_ms}
             r = self._session.get(
                 f"{self.api_url}/proxies/{encoded_name}/delay",
@@ -152,33 +205,29 @@ class IsolatedMihomoRunner:
             pass
         return None
 
+    def verify_egress(self, proxy_name: str) -> None:
+        """在测速隧道已连接、发送下载请求前校验实际出站。"""
+        if self.proc is None or self.proc.poll() is not None or proxy_name not in self._endpoints:
+            raise egress.PathBlocked("独立核心或节点连接不可验证")
+        egress.verify_egress(self.proc.pid, self._interface, self._endpoints[proxy_name], self._verge)
+
     def stop(self) -> None:
         """安全终止 Mihomo 子进程、删除临时配置并注销退出钩子。"""
-        if self.proc:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=2)
-            except Exception:
+        if self.proc is not None:
+            if self.proc.poll() is None:
                 try:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
                     self.proc.kill()
-                except Exception:
-                    pass
+                    self.proc.wait(timeout=2)
             self.proc = None
 
-        if os.path.exists(self.temp_config_path):
-            try:
-                os.remove(self.temp_config_path)
-            except Exception:
-                pass
+        if self._work_dir is not None:
+            shutil.rmtree(self._work_dir)
+            self._work_dir = None
 
         if self._session is not None:
-            try:
-                self._session.close()
-            except Exception:
-                pass
+            self._session.close()
             self._session = None
-
-        try:
-            atexit.unregister(self.stop)
-        except Exception:
-            pass
+        atexit.unregister(self.stop)

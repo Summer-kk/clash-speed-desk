@@ -10,14 +10,7 @@ import time
 import webbrowser
 from typing import List, Optional
 
-SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.abspath(os.path.join(SRC_DIR, ".."))
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
-
-from step02_server import create_server, shutdown_server
+from s02_server import create_server, shutdown_server
 
 
 def find_edge_executable() -> Optional[str]:
