@@ -1,4 +1,4 @@
-"""step02_server 与测速流式采样/中止功能的全离线单元测试。"""
+"""s02_server 与测速流式采样/中止功能的全离线单元测试。"""
 
 import json
 import os
@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -19,7 +20,7 @@ if ROOT_DIR not in sys.path:
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from step02_server import SpeedtestSessionManager, create_server, shutdown_server
+from s02_server import SpeedtestSessionManager, create_server, shutdown_server
 from utils.benchmark import test_download_speed
 from utils.reporter import export_markdown_report
 
@@ -51,13 +52,14 @@ class _MockRunner:
 
     instances = []
 
-    def __init__(self, core_path, config_dir, proxies, mixed_port=27897, controller_port=29097, secret="x"):
+    def __init__(self, core_path, config_dir, proxies, mixed_port=27897, controller_port=29097, secret="x", *, strict_egress=False):
         self.core_path = core_path
         self.config_dir = config_dir
         self.proxies = proxies
         self.mixed_port = mixed_port
         self.controller_port = controller_port
         self.secret = secret
+        self.strict_egress = strict_egress
         self.proxy_url = f"http://127.0.0.1:{mixed_port}"
         self.started = False
         self.stopped = False
@@ -114,6 +116,56 @@ def _collect_sse_events(url: str, collected: list, stop_flag: threading.Event):
 class TestStep02Server(unittest.TestCase):
     """覆盖流式测速、本地 HTTP/SSE 服务、并发锁与报告导出的离线测试。"""
 
+    def test_failed_switch_does_not_download_and_cleanup_holds_lock(self):
+        """切换失败跳过采样，清理线程返回前保留任务锁。"""
+        cleanup_started = threading.Event()
+        cleanup_allowed = threading.Event()
+        runner = Mock()
+        runner.select_proxy.return_value = False
+        runner.stop.side_effect = lambda: (cleanup_started.set(), cleanup_allowed.wait(3))
+        sample = Mock()
+        manager = SpeedtestSessionManager(
+            find_core_fn=lambda: "fake.exe", find_config_dir_fn=lambda: ".",
+            load_proxies_fn=lambda _: ([{"name": "失败节点", "type": "socks5"}], "fixture.yaml"),
+            runner_cls=lambda **_: runner, benchmark_fn=sample,
+        )
+        manager.start_test({"skip_ping": True})
+        try:
+            self.assertTrue(cleanup_started.wait(2))
+            self.assertTrue(manager.get_state()["running"])
+            sample.assert_not_called()
+        finally:
+            cleanup_allowed.set()
+            manager.close()
+        self.assertFalse(manager.get_state()["running"])
+        self.assertEqual(manager.get_state()["results"][0]["status"], "SWITCH_FAILED")
+
+    def test_short_sample_is_kept_separate_from_failures_and_can_be_exported(self):
+        """短样本在会话、摘要和报告中保留已下载数据。"""
+        node = {"name": "示例节点", "type": "socks5", "server": "proxy.example", "port": 1080}
+        runner = Mock()
+        sample = Mock(return_value={
+            "status": "SHORT_SAMPLE", "speed_mb_s": 0.5, "speed_mbps": 4.19,
+            "downloaded_bytes": 524288, "duration_s": 1.0,
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            manager = SpeedtestSessionManager(
+                find_core_fn=lambda: "fake.exe", find_config_dir_fn=lambda: directory,
+                load_proxies_fn=lambda _: ([node], "fixture.yaml"),
+                runner_cls=lambda **_: runner, benchmark_fn=sample,
+                default_export_path=os.path.join(directory, "report.md"),
+            )
+            manager.start_test({"skip_ping": True})
+            manager._worker_thread.join(timeout=3)
+            state = manager.get_state()
+            self.assertFalse(state["running"])
+            self.assertIsNone(sample.call_args.kwargs["verify_path"])
+            self.assertEqual(state["summary"]["success"], 0)
+            self.assertEqual(state["summary"]["failed"], 0)
+            self.assertEqual(state["summary"]["short_samples"], 1)
+            with open(manager.export_report(), encoding="utf-8") as report:
+                self.assertIn("| 0.50 | 4.19 | 短样本（524,288 B，1.000 s） |", report.read())
+
     def test_benchmark_progress_and_cancel(self):
         payload_server = ThreadingHTTPServer(("127.0.0.1", 0), _ChunkedPayloadHandler)
         port = payload_server.server_address[1]
@@ -132,7 +184,7 @@ class TestStep02Server(unittest.TestCase):
                 on_progress=lambda s: samples.append(s),
                 url_template=url_tpl,
             )
-            self.assertEqual(res["status"], "SUCCESS")
+            self.assertEqual(res["status"], "SHORT_SAMPLE")
             self.assertGreater(res["speed_mb_s"], 0.0)
             self.assertGreaterEqual(len(samples), 1)
 
@@ -165,7 +217,7 @@ class TestStep02Server(unittest.TestCase):
             {"name": "US-Dead", "type": "tuic"},
         ]
 
-        def fake_benchmark(proxy_url, size_mb=5, timeout_sec=6.0, stop_event=None, on_progress=None):
+        def fake_benchmark(proxy_url, size_mb=5, timeout_sec=6.0, stop_event=None, on_progress=None, verify_path=None):
             # 根据最近选中的节点模拟不同速率与采样推送
             current = _MockRunner.instances[-1].selected[-1]
             speed = 12.5 if current == "HK-Fast" else 3.2
@@ -240,6 +292,9 @@ class TestStep02Server(unittest.TestCase):
                     self.assertIn("speed_sample", event_names)
                     self.assertIn("node_result", event_names)
                     self.assertIn("done", event_names)
+                    deltas = [payload for name, payload in events if name == "node_result"]
+                    self.assertEqual([event["result"]["name"] for event in deltas], ["HK-Fast", "JP-Mid"])
+                    self.assertTrue(all("results" not in event for event in deltas))
 
                     state = s.get(f"{base_url}/api/state", timeout=3).json()
                     self.assertFalse(state["running"])
@@ -249,7 +304,7 @@ class TestStep02Server(unittest.TestCase):
                     self.assertEqual(state["results"][1]["name"], "JP-Mid")
                     self.assertEqual(state["results"][2]["status"], "TIMEOUT")
                     self.assertTrue(_MockRunner.instances[-1].stopped)
-                    self.assertTrue(os.path.exists(report_path))
+                    self.assertFalse(os.path.exists(report_path))
             finally:
                 sse_stop.set()
                 shutdown_server(server)
@@ -262,7 +317,7 @@ class TestStep02Server(unittest.TestCase):
             {"name": "JP-1", "type": "http"},
         ]
 
-        def slow_cancel_benchmark(proxy_url, size_mb=5, timeout_sec=6.0, stop_event=None, on_progress=None):
+        def slow_cancel_benchmark(proxy_url, size_mb=5, timeout_sec=6.0, stop_event=None, on_progress=None, verify_path=None):
             for _ in range(40):
                 if stop_event is not None and stop_event.is_set():
                     return {
@@ -372,6 +427,11 @@ class TestStep02Server(unittest.TestCase):
                     with open(report_path, "r", encoding="utf-8") as f:
                         content = f.read()
                     self.assertIn("HK-1", content)
+                    refused = s.post(f"{base_url}/api/export", json={}, timeout=3)
+                    self.assertEqual(refused.status_code, 409)
+                    self.assertEqual(refused.json()["code"], "REPORT_EXISTS")
+                    accepted = s.post(f"{base_url}/api/export", json={"overwrite": True}, timeout=3)
+                    self.assertEqual(accepted.status_code, 200)
 
                     reset_resp = s.post(f"{base_url}/api/reset", json={}, timeout=3)
                     self.assertEqual(reset_resp.status_code, 200)

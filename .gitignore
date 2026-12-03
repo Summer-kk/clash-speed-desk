@@ -1,13 +1,21 @@
-__pycache__/
-*.py[cod]
-*$py.class
+# Local environments and generated files
 .venv/
 venv/
-build/
-dist/
+__pycache__/
+*.py[cod]
+/01_inputs/
+/04_runs/
+/04_delivery/
+/release_pkg/
+/dist/
+/build/
+/ClashSpeedtest-win64.zip*
 *.spec
-01_inputs/temp_*.yaml
-04_delivery/speedtest_report.md
-99_archive/
+/speedtest_report.md
+*.tmp
+*.log
+
+# Local configuration
 .env
-*.db
+.env.*
+!.env.example

@@ -1,4 +1,4 @@
-"""step03_desktop 与统一入口 main.py 的离线单元测试。"""
+"""s03_desktop 与统一入口 main.py 的离线单元测试。"""
 
 import os
 import subprocess
@@ -16,8 +16,8 @@ if ROOT_DIR not in sys.path:
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from step02_server import SpeedtestSessionManager, create_server, shutdown_server
-from step03_desktop import _wait_until_clients_gone, build_edge_app_cmd, find_edge_executable
+from s02_server import SpeedtestSessionManager, create_server, shutdown_server
+from s03_desktop import _wait_until_clients_gone, build_edge_app_cmd, find_edge_executable
 
 
 class TestStep03Desktop(unittest.TestCase):
@@ -66,7 +66,7 @@ class TestStep03Desktop(unittest.TestCase):
                 self.assertIn("javascript", r_js.headers.get("Content-Type", ""))
 
                 # 测试目录穿越拦截
-                r_traversal = session.get(f"{base_url}/..%2fstep02_server.py", timeout=3)
+                r_traversal = session.get(f"{base_url}/..%2f__init__.py", timeout=3)
                 self.assertEqual(r_traversal.status_code, 403)
             finally:
                 shutdown_server(server)

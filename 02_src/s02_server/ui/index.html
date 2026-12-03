@@ -91,7 +91,7 @@
           <div class="speed-hero">
             <div class="speed-primary">
               <span class="speed-value" id="live-speed-mbs">0.00</span>
-              <span class="speed-unit">MB/s</span>
+              <span class="speed-unit">MiB/s</span>
             </div>
             <div class="speed-secondary">
               <span id="live-speed-mbps">0.00 Mbps</span>
@@ -107,7 +107,7 @@
             </div>
             <div class="metric-chip">
               <span class="metric-chip-label">当前传输</span>
-              <span class="metric-chip-value" id="live-bytes">0.0 / 0.0 MB</span>
+              <span class="metric-chip-value" id="live-bytes">0.0 / 0.0 MiB</span>
             </div>
             <div class="metric-chip">
               <span class="metric-chip-label">进度</span>
@@ -118,7 +118,7 @@
           <div class="chart-panel">
             <div class="chart-header">
               <span class="chart-title">实时速率波形</span>
-              <span class="chart-peak" id="chart-peak">峰值 0.00 MB/s</span>
+              <span class="chart-peak" id="chart-peak">峰值 0.00 MiB/s</span>
             </div>
             <div class="chart-canvas-wrap">
               <canvas id="speed-chart"></canvas>
@@ -221,10 +221,10 @@
                 <div class="field-group">
                   <span class="field-label">单节点测速大小</span>
                   <div class="segmented-control" id="seg-size" role="group" aria-label="单节点测速大小">
-                    <button type="button" class="seg-btn" data-value="3">3 MB</button>
-                    <button type="button" class="seg-btn active" data-value="5">5 MB</button>
-                    <button type="button" class="seg-btn" data-value="10">10 MB</button>
-                    <button type="button" class="seg-btn" data-value="20">20 MB</button>
+                    <button type="button" class="seg-btn" data-value="3">3 MiB</button>
+                    <button type="button" class="seg-btn active" data-value="5">5 MiB</button>
+                    <button type="button" class="seg-btn" data-value="10">10 MiB</button>
+                    <button type="button" class="seg-btn" data-value="20">20 MiB</button>
                   </div>
                 </div>
 
@@ -257,6 +257,14 @@
                       <span class="switch-thumb"></span>
                     </span>
                   </label>
+                  <label class="switch-row" for="toggle-strict-egress"
+                         title="仅支持使用公网 IPv4 地址的独立 HTTP 或 SOCKS5 节点">
+                    <span class="switch-text">严格出站验证</span>
+                    <input type="checkbox" id="toggle-strict-egress" class="switch-input" />
+                    <span class="switch-track" aria-hidden="true">
+                      <span class="switch-thumb"></span>
+                    </span>
+                  </label>
                 </div>
               </div>
             </div>
@@ -279,12 +287,12 @@
             <article class="glass-card stat-card">
               <span class="stat-label">成功测速</span>
               <strong class="stat-main" id="stat-success-count">0</strong>
-              <span class="stat-sub" id="stat-failed-count">异常或超时 0</span>
+              <span class="stat-sub" id="stat-failed-count">短样本 0 · 异常或超时 0</span>
             </article>
 
             <article class="glass-card stat-card">
               <span class="stat-label">平均下载速率</span>
-              <strong class="stat-main" id="stat-avg-mbs">0.00 MB/s</strong>
+              <strong class="stat-main" id="stat-avg-mbs">0.00 MiB/s</strong>
               <span class="stat-sub" id="stat-avg-mbps">0.00 Mbps</span>
             </article>
           </div>
@@ -303,7 +311,7 @@
             <div class="segmented-control compact-seg" id="seg-status-filter" role="group" aria-label="状态过滤">
               <button type="button" class="seg-btn active" data-value="all">全部</button>
               <button type="button" class="seg-btn" data-value="success">仅正常</button>
-              <button type="button" class="seg-btn" data-value="other">异常与略过</button>
+              <button type="button" class="seg-btn" data-value="other">短样本与其他</button>
             </div>
 
             <div class="segmented-control compact-seg" id="seg-sort-by" role="group" aria-label="排序方式">

@@ -1,10 +1,11 @@
 # Security Policy
 
-## Scope & Threat Model
+## Local data and network boundary
 
-- The local backend binds strictly to `127.0.0.1` and enforces `Origin` validation on `POST` endpoints.
-- Subscription URLs and uploaded YAML files are parsed in memory and never persisted to disk.
+- The desktop HTTP service binds to `127.0.0.1`. It checks the origin on state-changing requests that supply an Origin header.
+- Subscription URLs and uploaded YAML are parsed in memory. A test core receives the selected node fields in a temporary configuration that the runner removes during cleanup.
+- Treat real proxy configurations, subscription URLs, test reports, and temporary core files as private data.
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-Please open a private security advisory on GitHub rather than disclosing sensitive issues publicly.
+Please open a private security advisory on GitHub.

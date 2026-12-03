@@ -6,7 +6,7 @@ import mimetypes
 import os
 import queue
 import re
-import sys
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -14,14 +14,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
-
-# 确保 02_src 与项目根目录在 sys.path 中
-SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.abspath(os.path.join(SRC_DIR, ".."))
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
 
 from utils.benchmark import test_download_speed
 from utils.core_runner import IsolatedMihomoRunner, find_free_port
@@ -33,29 +25,14 @@ from utils.detector import (
     load_verge_proxies,
     parse_proxies_from_yaml_text,
 )
-from utils.reporter import export_markdown_report
+from utils.params import DEFAULT_PARAMS, normalize_params
+from utils.reporter import DEFAULT_EXPORT_PATH, export_markdown_report, sort_results
 
-if getattr(sys, "frozen", False):
-    _BASE_BUNDLE = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
-    _CANDIDATE_UI = os.path.join(_BASE_BUNDLE, "02_src", "ui")
-    UI_DIR = _CANDIDATE_UI if os.path.isdir(_CANDIDATE_UI) else os.path.join(SRC_DIR, "ui")
-    DEFAULT_EXPORT_PATH = os.path.join(os.path.dirname(sys.executable), "speedtest_report.md")
-else:
-    UI_DIR = os.path.join(SRC_DIR, "ui")
-    DEFAULT_EXPORT_PATH = os.path.join(ROOT_DIR, "04_delivery", "speedtest_report.md")
+UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
 
 
 class BusyError(RuntimeError):
     """当测速任务正在执行时触发并发冲突异常。"""
-
-
-def _sort_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """按成功状态优先、下载速度降序排列测速结果。"""
-    return sorted(
-        results,
-        key=lambda x: (1 if x.get("status") == "SUCCESS" else 0, float(x.get("speed_mb_s", 0.0))),
-        reverse=True,
-    )
 
 
 def _empty_live_speed() -> Dict[str, Any]:
@@ -66,17 +43,6 @@ def _empty_live_speed() -> Dict[str, Any]:
         "ttfb_ms": 0,
         "downloaded_bytes": 0,
         "total_bytes": 0,
-    }
-
-
-def _default_params() -> Dict[str, Any]:
-    """返回默认测速参数。"""
-    return {
-        "filter": "",
-        "size_mb": 5,
-        "timeout_sec": 6.0,
-        "top_n": 0,
-        "skip_ping": False,
     }
 
 
@@ -108,25 +74,28 @@ class SpeedtestSessionManager:
         self._fetch_url = fetch_url_fn
         self._default_export_path = default_export_path
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._subscribers: List[queue.Queue] = []
         self._ever_had_subscriber = False
         self._last_disconnect_at: Optional[float] = None
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
+        self._closing = False
+        self._cleanup_failed = False
 
         self._source_type = "verge"
         self._source_label = "Clash Verge 自动探测"
         self._custom_proxies: Optional[List[Dict[str, Any]]] = None
 
         self._run_id = 0
+        self._revision = 0
         self._running = False
         self._phase = "idle"
         self._message = "就绪"
         self._progress = {"current": 0, "total": 0, "percent": 0.0}
         self._current_node: Optional[str] = None
         self._live_speed = _empty_live_speed()
-        self._params = _default_params()
+        self._params = dict(DEFAULT_PARAMS)
         self._matched_count = 0
         self._alive_count = 0
         self._total_count = 0
@@ -217,6 +186,8 @@ class SpeedtestSessionManager:
             msg = "已切换为 Clash Verge 自动探测"
         elif kind == "yaml":
             parsed = self._parse_yaml(content or "")
+            if filename is not None and not isinstance(filename, str):
+                raise ValueError("文件名必须为文本")
             safe_name = os.path.basename((filename or "").strip()) or "导入配置.yaml"
             new_proxies = parsed
             new_label = f"本地 YAML: {safe_name}"
@@ -245,35 +216,40 @@ class SpeedtestSessionManager:
             self._error = None
             self._exported_path = None
             snapshot = self._snapshot_locked()
-
-        self._broadcast("snapshot", snapshot)
+            self._broadcast("snapshot", snapshot)
         return snapshot
 
     def _build_summary_locked(self) -> Dict[str, Any]:
         """在持有锁的条件下生成结果统计摘要。"""
-        sorted_items = _sort_results(self._results)
-        success_items = [item for item in sorted_items if item.get("status") == "SUCCESS"]
-        failed_items = [
-            item
-            for item in sorted_items
-            if item.get("status") != "SUCCESS" and "已略过" not in str(item.get("status", ""))
-        ]
-        best_node = copy.deepcopy(success_items[0]) if success_items else None
+        success = short_samples = failed = 0
+        best_node = None
+        for item in self._results:
+            status = item.get("status")
+            if status == "SUCCESS":
+                success += 1
+                if best_node is None or item.get("speed_mb_s", 0) > best_node.get("speed_mb_s", 0):
+                    best_node = item
+            elif status == "SHORT_SAMPLE":
+                short_samples += 1
+            elif "已略过" not in str(status):
+                failed += 1
         return {
             "total": self._total_count,
             "matched": self._matched_count,
             "alive": self._alive_count,
-            "tested": len(sorted_items),
-            "success": len(success_items),
-            "failed": len(failed_items),
-            "best_node": best_node,
+            "tested": len(self._results),
+            "success": success,
+            "short_samples": short_samples,
+            "failed": failed,
+            "best_node": copy.deepcopy(best_node),
         }
 
     def _snapshot_locked(self) -> Dict[str, Any]:
         """在持有锁的条件下构建只读状态快照。"""
-        sorted_items = _sort_results(self._results)
+        sorted_items = sort_results(self._results)
         return {
             "run_id": self._run_id,
+            "revision": self._revision,
             "running": self._running,
             "phase": self._phase,
             "message": self._message,
@@ -340,69 +316,29 @@ class SpeedtestSessionManager:
     def _broadcast(self, event_name: str, data: Dict[str, Any]) -> None:
         """向所有已连接的 SSE 客户端非阻塞广播事件。"""
         with self._lock:
-            subscribers = list(self._subscribers)
-
-        payload = {"event": event_name, "data": data}
-        for q in subscribers:
-            try:
-                q.put_nowait(payload)
-            except queue.Full:
-                # 丢弃最旧一条消息，避免慢消费者阻塞测速线程
+            self._revision += 1
+            payload = {"event": event_name, "data": {
+                **data, "run_id": self._run_id, "revision": self._revision,
+            }}
+            for subscriber in self._subscribers:
                 try:
-                    q.get_nowait()
-                    q.put_nowait(payload)
-                except Exception:
-                    pass
-
-    def _validate_params(self, raw_params: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """校验并规范化测速请求参数。"""
-        raw = raw_params or {}
-        if not isinstance(raw, dict):
-            raise ValueError("请求体必须为 JSON 对象")
-
-        filter_pattern = str(raw.get("filter", "") or "")
-        if filter_pattern:
-            try:
-                re.compile(filter_pattern, re.IGNORECASE)
-            except re.error as e:
-                raise ValueError(f"筛选正则表达式无效: {e}") from e
-
-        try:
-            size_mb = int(raw.get("size_mb", 5))
-        except (TypeError, ValueError) as e:
-            raise ValueError("size_mb 必须为整数") from e
-        if not 1 <= size_mb <= 50:
-            raise ValueError("size_mb 取值范围应为 1 到 50")
-
-        try:
-            timeout_sec = float(raw.get("timeout_sec", 6.0))
-        except (TypeError, ValueError) as e:
-            raise ValueError("timeout_sec 必须为数字") from e
-        if not 2.0 <= timeout_sec <= 30.0:
-            raise ValueError("timeout_sec 取值范围应为 2.0 到 30.0")
-
-        try:
-            top_n = int(raw.get("top_n", 0))
-        except (TypeError, ValueError) as e:
-            raise ValueError("top_n 必须为整数") from e
-        if top_n < 0:
-            raise ValueError("top_n 不能小于 0")
-
-        skip_ping = bool(raw.get("skip_ping", False))
-
-        return {
-            "filter": filter_pattern,
-            "size_mb": size_mb,
-            "timeout_sec": timeout_sec,
-            "top_n": top_n,
-            "skip_ping": skip_ping,
-        }
+                    subscriber.put_nowait(payload)
+                except queue.Full:
+                    # 增量流丢包后，用当前状态重新同步，避免缺少结果项。
+                    while True:
+                        try:
+                            subscriber.get_nowait()
+                        except queue.Empty:
+                            break
+                    subscriber.put_nowait({"event": "resync"})
 
     def start_test(self, raw_params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """校验参数、锁定会话并启动后台测速线程。"""
-        params = self._validate_params(raw_params)
+        params = normalize_params(raw_params)
 
         with self._lock:
+            if self._closing or self._cleanup_failed:
+                raise BusyError("服务正在退出或上次内核清理失败，请重新启动工具")
             if self._running:
                 raise BusyError("测速任务正在进行中，请先等待完成或停止当前任务")
 
@@ -426,16 +362,20 @@ class SpeedtestSessionManager:
 
             snapshot = self._snapshot_locked()
 
-        self._broadcast("status", snapshot)
-
-        worker = threading.Thread(
-            target=self._run_worker,
-            args=(run_id, params, stop_event),
-            name=f"speedtest-worker-{run_id}",
-            daemon=True,
-        )
-        self._worker_thread = worker
-        worker.start()
+            self._broadcast("status", snapshot)
+            self._worker_thread = threading.Thread(
+                target=self._run_worker, args=(params, stop_event),
+                name=f"speedtest-worker-{run_id}", daemon=True,
+            )
+            try:
+                self._worker_thread.start()
+            except RuntimeError:
+                self._worker_thread = None
+                self._running = False
+                self._phase = "error"
+                self._message = "无法启动测速后台线程"
+                self._broadcast("done", self._snapshot_locked())
+                raise BusyError(self._message)
         return snapshot
 
     def stop_test(self) -> Dict[str, Any]:
@@ -447,9 +387,21 @@ class SpeedtestSessionManager:
             self._phase = "stopping"
             self._message = "正在中止测速并清理测试核心..."
             snapshot = self._snapshot_locked()
-
-        self._broadcast("status", snapshot)
+            self._broadcast("status", snapshot)
         return snapshot
+
+    def close(self) -> None:
+        """阻止新任务并等待当前工作线程确认清理。"""
+        with self._lock:
+            self._closing = True
+            worker = self._worker_thread
+        self.stop_test()
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=15)
+            if worker.is_alive():
+                raise TimeoutError("等待测速后台线程清理超时")
+        if self._cleanup_failed:
+            raise RuntimeError("未能确认独立测速核心已清理")
 
     def reset_results(self) -> Dict[str, Any]:
         """在空闲状态下清空历史测速结果与状态摘要。"""
@@ -469,24 +421,19 @@ class SpeedtestSessionManager:
             self._error = None
             self._exported_path = None
             snapshot = self._snapshot_locked()
-
-        self._broadcast("snapshot", snapshot)
+            self._broadcast("snapshot", snapshot)
         return snapshot
 
-    def export_report(self, export_path: Optional[str] = None) -> str:
-        """将当前测速结果导出为 Markdown 报告。"""
+    def export_report(self, *, overwrite: bool = False) -> str:
+        """显式导出当前已完成的测速批次。"""
         with self._lock:
+            if self._running:
+                raise BusyError("请等待测速与清理完成后再导出")
             if not self._results:
                 raise ValueError("当前没有可导出的测速结果")
-            results_copy = copy.deepcopy(self._results)
-
-        target_path = export_path or self._default_export_path
-        self._export_fn(results_copy, target_path)
-
-        with self._lock:
-            self._exported_path = target_path
-
-        return target_path
+            self._export_fn(self._results, self._default_export_path, overwrite=overwrite)
+            self._exported_path = self._default_export_path
+            return self._exported_path
 
     def _update_status(
         self,
@@ -514,18 +461,18 @@ class SpeedtestSessionManager:
             elif current_node is not None:
                 self._current_node = current_node
             snapshot = self._snapshot_locked()
-
-        self._broadcast(broadcast_event, snapshot)
+            self._broadcast(broadcast_event, snapshot)
         return snapshot
 
     def _run_worker(
         self,
-        run_id: int,
         params: Dict[str, Any],
         stop_event: threading.Event,
     ) -> None:
-        """后台测速主流程，负责启动隔离核心、初筛延时、下载测速与自动导出。"""
+        """后台测速主流程，负责隔离内核、延时初筛与下载测速。"""
         runner = None
+        phase, message = "completed", "测速已完成"
+        error = None
         try:
             core_path = self._find_core()
             with self._lock:
@@ -554,17 +501,13 @@ class SpeedtestSessionManager:
                 self._matched_count = len(target_proxies)
 
             if not target_proxies:
+                message = "没有匹配到符合条件的节点"
                 with self._lock:
-                    self._running = False
-                    self._phase = "completed"
-                    self._message = "没有匹配到符合条件的节点"
                     self._progress = {"current": 0, "total": 0, "percent": 100.0}
-                    snapshot = self._snapshot_locked()
-                self._broadcast("done", snapshot)
                 return
 
             if stop_event.is_set():
-                self._finish_cancelled()
+                stop_event.set()
                 return
 
             mixed_port = self._free_port_fn()
@@ -583,12 +526,12 @@ class SpeedtestSessionManager:
                 proxies=target_proxies,
                 mixed_port=mixed_port,
                 controller_port=controller_port,
-                secret=f"speedtest-{run_id}",
+                strict_egress=params["strict_egress"],
             )
             runner.start()
 
             if stop_event.is_set():
-                self._finish_cancelled()
+                stop_event.set()
                 return
 
             # 阶段一：并发连通性与延时初筛
@@ -657,19 +600,15 @@ class SpeedtestSessionManager:
                                 "total": total_ping,
                                 "percent": round((completed_ping / total_ping) * 100.0, 1) if total_ping else 0.0,
                             }
-                            snapshot = self._snapshot_locked()
-
-                        self._broadcast(
-                            "ping_result",
-                            {
+                            self._broadcast("ping_result", {
                                 "node": ping_item,
-                                "progress": snapshot["progress"],
-                                "summary": snapshot["summary"],
-                            },
-                        )
+                                "progress": self._progress,
+                                "summary": self._build_summary_locked(),
+                            })
+
 
                 if stop_event.is_set():
-                    self._finish_cancelled()
+                    stop_event.set()
                     return
 
                 alive_proxies.sort(key=lambda x: x[1] if x[1] is not None else 10**9)
@@ -706,7 +645,7 @@ class SpeedtestSessionManager:
 
             for idx, (proxy_dict, delay) in enumerate(alive_proxies, start=1):
                 if stop_event.is_set():
-                    self._finish_cancelled()
+                    stop_event.set()
                     return
 
                 p_name = proxy_dict.get("name", "Unknown")
@@ -722,34 +661,37 @@ class SpeedtestSessionManager:
                         "total": total_bench,
                         "percent": round(((idx - 1) / total_bench) * 100.0, 1) if total_bench else 0.0,
                     }
-                    status_snap = self._snapshot_locked()
-                self._broadcast("status", status_snap)
-
-                runner.select_proxy(p_name)
+                    self._broadcast("node_start", {
+                        "current_node": self._current_node,
+                        "live_speed": self._live_speed,
+                    })
 
                 def on_sample(sample: Dict[str, Any], node_name: str = p_name) -> None:
                     if stop_event.is_set():
                         return
                     with self._lock:
                         self._live_speed = dict(sample)
-                    self._broadcast(
-                        "speed_sample",
-                        {
-                            "node": node_name,
-                            "sample": sample,
-                        },
+                        self._broadcast(
+                            "speed_sample",
+                            {
+                                "node": node_name,
+                                "sample": sample,
+                            },
+                        )
+
+                bench = {"status": "SWITCH_FAILED", "reason": "节点切换未确认，已跳过下载"}
+                if runner.select_proxy(p_name):
+                    bench = self._benchmark_fn(
+                        proxy_url=runner.proxy_url,
+                        size_mb=params["size_mb"],
+                        timeout_sec=params["timeout_sec"],
+                        stop_event=stop_event,
+                        on_progress=on_sample,
+                        verify_path=(lambda: runner.verify_egress(p_name)) if params["strict_egress"] else None,
                     )
 
-                bench = self._benchmark_fn(
-                    proxy_url=runner.proxy_url,
-                    size_mb=params["size_mb"],
-                    timeout_sec=params["timeout_sec"],
-                    stop_event=stop_event,
-                    on_progress=on_sample,
-                )
-
                 if stop_event.is_set() or bench.get("status") == "CANCELLED":
-                    self._finish_cancelled()
+                    stop_event.set()
                     return
 
                 item = {
@@ -765,67 +707,35 @@ class SpeedtestSessionManager:
                         "total": total_bench,
                         "percent": round((idx / total_bench) * 100.0, 1) if total_bench else 100.0,
                     }
-                    snapshot = self._snapshot_locked()
-
-                self._broadcast(
-                    "node_result",
-                    {
+                    self._broadcast("node_result", {
                         "result": item,
-                        "progress": snapshot["progress"],
-                        "summary": snapshot["summary"],
-                        "results": snapshot["results"],
-                    },
-                )
+                        "progress": self._progress,
+                        "summary": self._build_summary_locked(),
+                    })
 
-            # 完成收尾并自动导出报告
-            with self._lock:
-                results_copy = copy.deepcopy(self._results)
-
-            exported_path = None
-            if results_copy:
-                try:
-                    self._export_fn(results_copy, self._default_export_path)
-                    exported_path = self._default_export_path
-                except Exception:
-                    exported_path = None
-
-            with self._lock:
-                self._running = False
-                self._phase = "completed"
-                self._current_node = None
-                self._exported_path = exported_path
-                self._message = "测速已完成"
-                snapshot = self._snapshot_locked()
-            self._broadcast("done", snapshot)
-
-        except Exception as e:
-            if stop_event.is_set():
-                self._finish_cancelled()
-                return
-            with self._lock:
-                self._running = False
-                self._phase = "error"
-                self._current_node = None
-                self._error = str(e)
-                self._message = f"测速失败: {e}"
-                snapshot = self._snapshot_locked()
-            self._broadcast("done", snapshot)
+        except Exception as exc:
+            error = str(exc)
         finally:
+            cleanup_failed = False
             if runner is not None:
                 try:
                     runner.stop()
-                except Exception:
-                    pass
-
-    def _finish_cancelled(self) -> None:
-        """记录任务已中止状态并通知所有订阅者。"""
-        with self._lock:
-            self._running = False
-            self._phase = "cancelled"
-            self._current_node = None
-            self._message = "测速已中止"
-            snapshot = self._snapshot_locked()
-        self._broadcast("done", snapshot)
+                except (OSError, subprocess.SubprocessError, RuntimeError):
+                    cleanup_failed = True
+            with self._lock:
+                if cleanup_failed:
+                    error = "未能确认独立测速核心已退出或临时配置已删除"
+                    self._cleanup_failed = True
+                elif stop_event.is_set():
+                    phase, message, error = "cancelled", "测速已中止", None
+                if error is not None:
+                    phase, message = "error", f"测速失败: {error}"
+                self._running = False
+                self._phase = phase
+                self._message = message
+                self._current_node = None
+                self._error = error
+                self._broadcast("done", self._snapshot_locked())
 
 
 class SpeedtestHTTPServer(ThreadingHTTPServer):
@@ -891,7 +801,7 @@ class SpeedtestRequestHandler(BaseHTTPRequestHandler):
         try:
             data = json.loads(raw.decode("utf-8"))
         except Exception as e:
-            raise ValueError(f"JSON 格式错误: {e}") from e
+            raise ValueError("请求体 JSON 格式无效") from None
         if not isinstance(data, dict):
             raise ValueError("请求体必须为 JSON 对象")
         return data
@@ -967,10 +877,21 @@ class SpeedtestRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/export":
             try:
-                saved_path = manager.export_report()
+                overwrite = body.get("overwrite", False)
+                if type(overwrite) is not bool:
+                    raise ValueError("覆盖确认必须为布尔值")
+                saved_path = manager.export_report(overwrite=overwrite)
                 self._send_json(HTTPStatus.OK, {"ok": True, "path": saved_path})
-            except ValueError as e:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(e)})
+            except FileExistsError:
+                self._send_json(HTTPStatus.CONFLICT, {
+                    "ok": False, "code": "REPORT_EXISTS", "error": "报告已存在，是否覆盖？",
+                })
+            except BusyError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+            except OSError:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "报告写入失败，请检查目录权限或文件占用"})
             return
 
         if path == "/api/source":
@@ -1028,7 +949,10 @@ class SpeedtestRequestHandler(BaseHTTPRequestHandler):
                 if msg is None or self.server.shutdown_event.is_set():
                     break
 
-                self._write_sse_event(msg["event"], msg["data"])
+                if msg["event"] == "resync":
+                    self._write_sse_event("snapshot", manager.get_state())
+                else:
+                    self._write_sse_event(msg["event"], msg["data"])
 
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
@@ -1115,7 +1039,14 @@ def create_server(
 def shutdown_server(server: SpeedtestHTTPServer) -> None:
     """优雅关闭测速服务、中止后台任务并释放所有 SSE 连接。"""
     server.shutdown_event.set()
-    server.manager.stop_test()
+    try:
+        server.manager.close()
+    finally:
+        _close_http_server(server)
+
+
+def _close_http_server(server: SpeedtestHTTPServer) -> None:
+    """断开 SSE 并关闭 HTTP 监听。"""
     server.manager.close_all_subscribers()
     if getattr(server, "_serving", False):
         try:

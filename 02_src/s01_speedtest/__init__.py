@@ -1,21 +1,14 @@
+"""命令行测速编排与参数解析。"""
+
 import argparse
 import re
 import sys
-import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any
 
 # Ensure UTF-8 output on Windows consoles
 if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
-
-# Ensure 02_src and project root are in sys.path
-SRC_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT_DIR = os.path.abspath(os.path.join(SRC_DIR, ".."))
-if SRC_DIR not in sys.path:
-    sys.path.insert(0, SRC_DIR)
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
 
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeRemainingColumn
@@ -25,24 +18,35 @@ from utils.detector import (
     find_mihomo_core,
     find_verge_config_dir,
     load_verge_proxies,
-    parse_proxies_from_yaml_text,
+    load_proxies_from_file,
 )
 from utils.core_runner import IsolatedMihomoRunner
 from utils.benchmark import test_download_speed
+from utils.params import DEFAULT_PARAMS, normalize_params
 from utils.reporter import print_results_table, export_markdown_report
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Clash Verge 节点带宽与真实下载速度测速工具")
-    parser.add_argument("--filter", "-f", type=str, default="", help="按节点名称关键词或正则筛选测试节点（如 '香港|日本'）")
-    parser.add_argument("--size", "-s", type=int, default=5, help="单节点测速下载大小（MB，默认 5MB）")
-    parser.add_argument("--timeout", "-t", type=float, default=6.0, help="单节点测速最大超时时间（秒，默认 6.0）")
-    parser.add_argument("--top", type=int, default=0, help="仅对延时最低的前 N 个节点进行带宽测速（0 表示测速全部）")
+    parser.add_argument("--filter", "-f", type=str, default=DEFAULT_PARAMS["filter"], help="按节点名称关键词或正则筛选测试节点（如 '香港|日本'）")
+    parser.add_argument("--size", "-s", type=int, default=DEFAULT_PARAMS["size_mb"], help="单节点测速下载大小（MiB，默认 5 MiB）")
+    parser.add_argument("--timeout", "-t", type=float, default=DEFAULT_PARAMS["timeout_sec"], help="单节点测速最大超时时间（秒，默认 6.0）")
+    parser.add_argument("--top", type=int, default=DEFAULT_PARAMS["top_n"], help="仅对延时最低的前 N 个节点进行带宽测速（0 表示测速全部）")
     parser.add_argument("--skip-ping", action="store_true", help="跳过初筛 Ping 延时测试，直接全量测速")
+    parser.add_argument("--strict-egress", action="store_true", help="启用严格物理出站验证（仅公网 IPv4 HTTP/SOCKS5）")
     parser.add_argument("--config", "-c", type=str, default="", help="指定本地 Clash YAML 配置文件路径（可选）")
     parser.add_argument("--url", "-u", type=str, default="", help="指定 Clash 订阅链接（仅内存解析，可选）")
-    parser.add_argument("--export", "-e", type=str, default=r"04_delivery/speedtest_report.md", help="输出 Markdown 测速报告路径")
-    return parser.parse_args()
+    parser.add_argument("--export", "-e", type=str, default="", help="显式导出 Markdown 测速报告到指定路径")
+    parser.add_argument("--overwrite", action="store_true", help="确认覆盖已存在的导出文件")
+    args = parser.parse_args()
+    if args.overwrite and not args.export:
+        parser.error("--overwrite 必须与 --export 一起使用")
+    try:
+        normalize_params({"filter": args.filter, "size_mb": args.size, "timeout_sec": args.timeout,
+                          "top_n": args.top, "skip_ping": args.skip_ping, "strict_egress": args.strict_egress})
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args
 
 
 def run_speedtest(
@@ -51,10 +55,14 @@ def run_speedtest(
     timeout_sec: float = 6.0,
     top_n: int = 0,
     skip_ping: bool = False,
-    export_path: str = r"04_delivery/speedtest_report.md",
+    export_path: str = "",
     config_path: str = "",
     sub_url: str = "",
+    overwrite: bool = False,
+    strict_egress: bool = False,
 ):
+    normalize_params({"filter": filter_pattern, "size_mb": size_mb, "timeout_sec": timeout_sec,
+                      "top_n": top_n, "skip_ping": skip_ping, "strict_egress": strict_egress})
     console = Console()
     console.print("[bold cyan]>>> Clash Verge 节点带宽（真实下载速率）测试启动[/bold cyan]")
 
@@ -63,13 +71,12 @@ def run_speedtest(
         core_path = find_mihomo_core()
         console.print(f"[*] 检测到核心: [green]{core_path}[/green]")
         if config_path:
-            with open(config_path, "r", encoding="utf-8") as f:
-                all_proxies = parse_proxies_from_yaml_text(f.read())
-            config_dir = os.path.dirname(core_path) or "."
+            all_proxies = load_proxies_from_file(config_path)
+            config_dir = find_verge_config_dir() if strict_egress else "."
             console.print(f"[*] 读取本地配置: [green]{config_path}[/green] (共 {len(all_proxies)} 个节点)")
         elif sub_url:
             all_proxies = fetch_proxies_from_url(sub_url)
-            config_dir = os.path.dirname(core_path) or "."
+            config_dir = find_verge_config_dir() if strict_egress else "."
             console.print(f"[*] 从订阅链接加载成功 (共 {len(all_proxies)} 个节点)")
         else:
             config_dir = find_verge_config_dir()
@@ -91,11 +98,12 @@ def run_speedtest(
         return []
 
     # 3. 启动隔离测试核心
-    console.print("[*] 正在启动独立隔离测试核心（端口 27897 / 29097，不影响正常上网）...")
+    console.print("[*] 正在启动独立隔离测试核心...")
     runner = IsolatedMihomoRunner(
         core_path=core_path,
         config_dir=config_dir,
         proxies=target_proxies,
+        strict_egress=strict_egress,
     )
     try:
         runner.start()
@@ -166,7 +174,7 @@ def run_speedtest(
             alive_proxies = [(p, None) for p in target_proxies]
 
         # 5. 真实带宽下载测速
-        console.print(f"[*] 开始进行真实带宽测速 (单节点测速上限: {size_mb} MB, 最长 {timeout_sec} 秒)...")
+        console.print(f"[*] 开始进行真实带宽测速 (单节点测速上限: {size_mb} MiB, 最长 {timeout_sec} 秒)...")
         with Progress(
             SpinnerColumn(),
             TextColumn("[progress.description]{task.description}"),
@@ -180,15 +188,14 @@ def run_speedtest(
                 name = p.get("name")
                 progress.update(speed_task, description=f"测速: [cyan]{name}[/cyan]")
                 
-                # 切换节点
-                runner.select_proxy(name)
-                
-                # 执行下载测速
-                bench = test_download_speed(
-                    proxy_url=runner.proxy_url,
-                    size_mb=size_mb,
-                    timeout_sec=timeout_sec,
-                )
+                bench = {"status": "SWITCH_FAILED", "reason": "节点切换未确认，已跳过下载"}
+                if runner.select_proxy(name):
+                    bench = test_download_speed(
+                        proxy_url=runner.proxy_url,
+                        size_mb=size_mb,
+                        timeout_sec=timeout_sec,
+                        verify_path=(lambda: runner.verify_egress(name)) if strict_egress else None,
+                    )
 
                 item = {
                     "name": name,
@@ -208,7 +215,14 @@ def run_speedtest(
 
     # 7. 导出报告
     if export_path:
-        export_markdown_report(results, export_path)
+        try:
+            export_markdown_report(results, export_path, overwrite=overwrite)
+        except FileExistsError:
+            console.print("[red]报告已存在。需要覆盖时请明确传入 --overwrite。[/red]")
+            sys.exit(1)
+        except OSError:
+            console.print("[red]报告写入失败，请检查目录权限或文件占用。[/red]")
+            sys.exit(1)
         console.print(f"[*] 完整测速报告已导出至: [green]{export_path}[/green]")
 
     return results
@@ -222,7 +236,9 @@ if __name__ == "__main__":
         timeout_sec=args.timeout,
         top_n=args.top,
         skip_ping=args.skip_ping,
+        strict_egress=args.strict_egress,
         export_path=args.export,
         config_path=args.config,
         sub_url=args.url,
+        overwrite=args.overwrite,
     )

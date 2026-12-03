@@ -1,6 +1,6 @@
 /**
  * Clash 带宽测速 - 现代磨砂前端控制脚本
- * 对接本地 HTTP + SSE 服务（02_src/step02_server.py）
+ * 对接本地 HTTP + SSE 服务（02_src/s02_server/__init__.py）
  */
 (function () {
   "use strict";
@@ -59,6 +59,7 @@
     segTimeout: document.getElementById("seg-timeout"),
     segTop: document.getElementById("seg-top"),
     toggleSkipPing: document.getElementById("toggle-skip-ping"),
+    toggleStrictEgress: document.getElementById("toggle-strict-egress"),
     statBestName: document.getElementById("stat-best-name"),
     statBestSpeed: document.getElementById("stat-best-speed"),
     statAliveRatio: document.getElementById("stat-alive-ratio"),
@@ -89,6 +90,7 @@
       timeout_sec: 6,
       top_n: 0,
       skip_ping: false,
+      strict_egress: false,
     },
     eventSource: null,
     reconnectTimer: null,
@@ -122,14 +124,14 @@
       if (numeric > this.peak) {
         this.peak = numeric;
       }
-      dom.chartPeak.textContent = `峰值 ${this.peak.toFixed(2)} MB/s`;
+      dom.chartPeak.textContent = `峰值 ${this.peak.toFixed(2)} MiB/s`;
       this.draw();
     }
 
     reset() {
       this.samples = [];
       this.peak = 0;
-      dom.chartPeak.textContent = "峰值 0.00 MB/s";
+      dom.chartPeak.textContent = "峰值 0.00 MiB/s";
       this.draw();
     }
 
@@ -302,7 +304,7 @@
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const errMsg = data.error || `请求失败 (${resp.status})`;
-      throw new Error(errMsg);
+      throw Object.assign(new Error(errMsg), { code: data.code });
     }
     return data;
   }
@@ -349,6 +351,7 @@
     dom.inputFilter.disabled = disabled;
     dom.btnClearFilter.disabled = disabled;
     dom.toggleSkipPing.disabled = disabled;
+    dom.toggleStrictEgress.disabled = disabled;
     dom.btnRefreshEnv.disabled = disabled;
     dom.btnPickYaml.disabled = disabled;
     dom.inputSubUrl.disabled = disabled;
@@ -416,7 +419,7 @@
     dom.liveSpeedMbs.textContent = mbs.toFixed(2);
     dom.liveSpeedMbps.textContent = `${mbps.toFixed(2)} Mbps`;
     dom.liveTtfb.textContent = ttfb > 0 ? `${ttfb} ms` : "-- ms";
-    dom.liveBytes.textContent = `${downMb.toFixed(1)} / ${totalMb.toFixed(1)} MB`;
+    dom.liveBytes.textContent = `${downMb.toFixed(1)} / ${totalMb.toFixed(1)} MiB`;
   }
 
   function updateSummaryStats(state) {
@@ -429,12 +432,12 @@
     dom.statAliveRatio.textContent = `${alive} / ${matched}`;
     dom.statTotalNodes.textContent = `配置总节点 ${totalConfigNodes}`;
     dom.statSuccessCount.textContent = String(summary.success || 0);
-    dom.statFailedCount.textContent = `异常或超时 ${summary.failed || 0}`;
+    dom.statFailedCount.textContent = `短样本 ${summary.short_samples || 0} · 异常或超时 ${summary.failed || 0}`;
 
     const best = summary.best_node;
     if (best) {
       dom.statBestName.textContent = best.name;
-      dom.statBestSpeed.textContent = `${Number(best.speed_mb_s || 0).toFixed(2)} MB/s (${Number(best.speed_mbps || 0).toFixed(2)} Mbps)`;
+      dom.statBestSpeed.textContent = `${Number(best.speed_mb_s || 0).toFixed(2)} MiB/s (${Number(best.speed_mbps || 0).toFixed(2)} Mbps)`;
     } else {
       dom.statBestName.textContent = "--";
       dom.statBestSpeed.textContent = "等待测速结果";
@@ -443,10 +446,11 @@
     const okNodes = results.filter((item) => item.status === "SUCCESS");
     if (okNodes.length > 0) {
       const avgMbs = okNodes.reduce((acc, item) => acc + Number(item.speed_mb_s || 0), 0) / okNodes.length;
-      dom.statAvgMbs.textContent = `${avgMbs.toFixed(2)} MB/s`;
-      dom.statAvgMbps.textContent = `${(avgMbs * 8).toFixed(2)} Mbps`;
+      dom.statAvgMbs.textContent = `${avgMbs.toFixed(2)} MiB/s`;
+      const avgMbps = okNodes.reduce((acc, item) => acc + Number(item.speed_mbps || 0), 0) / okNodes.length;
+      dom.statAvgMbps.textContent = `${avgMbps.toFixed(2)} Mbps`;
     } else {
-      dom.statAvgMbs.textContent = "0.00 MB/s";
+      dom.statAvgMbs.textContent = "0.00 MiB/s";
       dom.statAvgMbps.textContent = "0.00 Mbps";
     }
   }
@@ -464,11 +468,11 @@
       return true;
     });
 
+    const priority = { SUCCESS: 2, SHORT_SAMPLE: 1 };
     filtered.sort((a, b) => {
-      const aOk = a.status === "SUCCESS" ? 1 : 0;
-      const bOk = b.status === "SUCCESS" ? 1 : 0;
-      if (aOk !== bOk) {
-        return bOk - aOk;
+      const rankDifference = (priority[b.status] || 0) - (priority[a.status] || 0);
+      if (rankDifference) {
+        return rankDifference;
       }
       if (appState.sortBy === "delay") {
         const da = typeof a.delay_ms === "number" ? a.delay_ms : 1e9;
@@ -492,6 +496,7 @@
     dom.rankingCount.textContent = `${rows.length} 项`;
 
     if (rawResults.length === 0) {
+      appState.rankingRows = new Map();
       if (state && state.running) {
         dom.rankingTbody.innerHTML = "";
         dom.emptyState.classList.remove("hidden");
@@ -539,27 +544,60 @@
       0.01
     );
 
-    const htmlRows = rows.map((item, idx) => {
+    const previous = appState.rankingRows || new Map();
+    const next = new Map();
+    rows.forEach((item, idx) => {
+      const existing = previous.get(item.name);
+      const row = existing && existing.item === item ? existing.row : createRankingRow(item);
       const rank = idx + 1;
-      const rankCls = rank <= 3 && item.status === "SUCCESS" ? `top-${rank}` : "";
+      const badge = row.querySelector(".rank-badge");
+      const rankText = String(rank);
+      if (badge.textContent !== rankText) badge.textContent = rankText;
+      const rankCls = rank <= 3 && item.status === "SUCCESS" ? " top-" + rank : "";
+      if (badge.className !== "rank-badge" + rankCls) badge.className = "rank-badge" + rankCls;
+      const speed = Number(item.speed_mb_s || 0);
+      const width = item.status === "SUCCESS" ? Math.max(2, Math.min(100, (speed / maxSpeed) * 100)) : 0;
+      const bar = row.querySelector(".speed-bar-fill");
+      if (bar.style.width !== width.toFixed(1) + "%") bar.style.width = width.toFixed(1) + "%";
+      if (dom.rankingTbody.children[idx] !== row) {
+        dom.rankingTbody.insertBefore(row, dom.rankingTbody.children[idx] || null);
+      }
+      next.set(item.name, { item, row });
+    });
+    while (dom.rankingTbody.children.length > rows.length) {
+      dom.rankingTbody.lastElementChild.remove();
+    }
+    appState.rankingRows = next;
+  }
+
+  function createRankingRow(item) {
       const delayText = typeof item.delay_ms === "number" ? `${item.delay_ms} ms` : "--";
-      const ttfbText = item.ttfb_ms > 0 && item.status === "SUCCESS" ? `${item.ttfb_ms} ms` : "--";
+      const shortSample = item.status === "SHORT_SAMPLE";
+      const hasSample = item.status === "SUCCESS" || shortSample;
+      const ttfbText = item.ttfb_ms > 0 && hasSample ? `${item.ttfb_ms} ms` : "--";
       const mbs = Number(item.speed_mb_s || 0);
       const mbps = Number(item.speed_mbps || 0);
-      const barRatio = item.status === "SUCCESS" ? Math.max(2, Math.min(100, (mbs / maxSpeed) * 100)) : 0;
+      const sampleDetails = shortSample
+        ? `<span class="speed-cell-sub">${Number(item.downloaded_bytes).toLocaleString()} B · ${Number(item.duration_s).toFixed(3)} s</span>`
+        : "";
 
       let statusCls = "err";
-      let statusLabel = item.status || "未知";
+      const statusText = {
+        SWITCH_FAILED: "切换失败", PATH_BLOCKED: "出站未验证", INVALID_RESPONSE: "响应无效",
+        SHORT_SAMPLE: "短样本", TIMEOUT: "超时",
+      };
+      let statusLabel = statusText[item.status] || item.status || "未知";
       if (item.status === "SUCCESS") {
         statusCls = "ok";
         statusLabel = "正常";
-      } else if (String(item.status || "").includes("已略过")) {
+      } else if (shortSample || String(item.status || "").includes("已略过")) {
         statusCls = "skip";
       }
 
-      return `
+      const table = document.createElement("tbody");
+      table.innerHTML = `
         <tr>
-          <td class="col-rank"><span class="rank-badge ${rankCls}">${rank}</span></td>
+          <td class="col-rank"><span class="rank-badge"></span></td>
           <td class="node-name-cell">${escapeHtml(item.name || "Unknown")}</td>
           <td><span class="proto-pill">${escapeHtml(item.type || "unknown")}</span></td>
           <td>${escapeHtml(delayText)}</td>
@@ -567,23 +605,30 @@
           <td>
             <div class="speed-cell-wrap">
               <div class="speed-cell-nums">
-                <span class="speed-cell-main">${mbs.toFixed(2)} MB/s</span>
-                <span class="speed-cell-sub">${mbps.toFixed(2)} Mbps</span>
+                <span class="speed-cell-main">${hasSample ? mbs.toFixed(2) + " MiB/s" : "--"}</span>
+                <span class="speed-cell-sub">${hasSample ? mbps.toFixed(2) + " Mbps" : "--"}</span>
+                ${sampleDetails}
               </div>
               <div class="speed-bar-track">
-                <div class="speed-bar-fill" style="width: ${barRatio.toFixed(1)}%"></div>
+                <div class="speed-bar-fill"></div>
               </div>
             </div>
           </td>
-          <td><span class="status-pill ${statusCls}">${escapeHtml(statusLabel)}</span></td>
+          <td><span class="status-pill ${statusCls}" title="${escapeHtml(item.reason || statusLabel)}">${escapeHtml(statusLabel)}</span></td>
         </tr>
       `;
-    });
+      return table.firstElementChild;
+  }
 
-    dom.rankingTbody.innerHTML = htmlRows.join("");
+  function currentEvent(payload) {
+    const state = appState.serverState;
+    if (!state || payload.run_id !== state.run_id || payload.revision <= state.revision) return false;
+    state.revision = payload.revision;
+    return true;
   }
 
   function applyFullState(state) {
+    if (appState.serverState && state.revision < appState.serverState.revision) return;
     appState.serverState = state;
     updateIslandAndButtons(state);
     updateLiveTelemetry(state);
@@ -640,9 +685,17 @@
       applyFullState(data);
     });
 
+    es.addEventListener("node_start", (ev) => {
+      const payload = JSON.parse(ev.data);
+      if (!currentEvent(payload)) return;
+      appState.serverState.current_node = payload.current_node;
+      appState.serverState.live_speed = payload.live_speed;
+      updateLiveTelemetry(appState.serverState);
+    });
+
     es.addEventListener("ping_result", (ev) => {
       const payload = JSON.parse(ev.data);
-      if (!appState.serverState) {
+      if (!currentEvent(payload)) {
         return;
       }
       appState.serverState.progress = payload.progress;
@@ -654,7 +707,7 @@
 
     es.addEventListener("speed_sample", (ev) => {
       const payload = JSON.parse(ev.data);
-      if (!appState.serverState) {
+      if (!currentEvent(payload)) {
         return;
       }
       appState.serverState.current_node = payload.node;
@@ -665,12 +718,12 @@
 
     es.addEventListener("node_result", (ev) => {
       const payload = JSON.parse(ev.data);
-      if (!appState.serverState) {
+      if (!currentEvent(payload)) {
         return;
       }
       appState.serverState.progress = payload.progress;
       appState.serverState.summary = payload.summary;
-      appState.serverState.results = payload.results;
+      appState.serverState.results.push(payload.result);
       updateIslandAndButtons(appState.serverState);
       updateLiveTelemetry(appState.serverState);
       updateSummaryStats(appState.serverState);
@@ -679,10 +732,11 @@
 
     es.addEventListener("done", (ev) => {
       const data = JSON.parse(ev.data);
+      if (appState.serverState && data.revision < appState.serverState.revision) return;
       appState.pendingAction = false;
       applyFullState(data);
       if (data.phase === "completed") {
-        showToast(data.exported_path ? `测速完成，报告已保存至 ${data.exported_path}` : "测速已完成");
+        showToast("测速已完成");
       } else if (data.phase === "cancelled") {
         showToast("已中止测速并安全清理测试核心");
       } else if (data.phase === "error") {
@@ -758,8 +812,18 @@
 
     dom.btnExport.addEventListener("click", async () => {
       try {
-        const resp = await apiRequest("/api/export", { method: "POST", body: "{}" });
-        showToast(`报告已导出至 ${resp.path}`);
+        const exportReport = (overwrite) => apiRequest("/api/export", {
+          method: "POST", body: JSON.stringify({ overwrite }),
+        });
+        let resp;
+        try {
+          resp = await exportReport(false);
+        } catch (err) {
+          if (err.code !== "REPORT_EXISTS") throw err;
+          if (!window.confirm(err.message)) return;
+          resp = await exportReport(true);
+        }
+        showToast("报告已导出至 " + resp.path);
       } catch (err) {
         showAlert(err.message);
       }
@@ -924,10 +988,15 @@
     bindSegmented(dom.segTimeout, "timeout_sec", (v) => parseFloat(v));
     bindSegmented(dom.segTop, "top_n", (v) => parseInt(v, 10));
 
-    dom.toggleSkipPing.addEventListener("change", () => {
-      appState.params.skip_ping = dom.toggleSkipPing.checked;
-      resetOldResultsIfNeeded();
-    });
+    for (const [toggle, param] of [
+      [dom.toggleSkipPing, "skip_ping"],
+      [dom.toggleStrictEgress, "strict_egress"],
+    ]) {
+      toggle.addEventListener("change", () => {
+        appState.params[param] = toggle.checked;
+        resetOldResultsIfNeeded();
+      });
+    }
 
     // 榜单筛选与排序
     dom.segStatusFilter.addEventListener("click", (ev) => {

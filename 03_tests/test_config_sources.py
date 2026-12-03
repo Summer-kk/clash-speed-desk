@@ -17,7 +17,7 @@ if ROOT_DIR not in sys.path:
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from step02_server import SpeedtestSessionManager, create_server, shutdown_server
+from s02_server import SpeedtestSessionManager, create_server, shutdown_server
 from utils.detector import fetch_proxies_from_url, parse_proxies_from_yaml_text
 
 SAMPLE_YAML = """
@@ -50,6 +50,16 @@ class _SubHandler(BaseHTTPRequestHandler):
 
 class TestStep04OpenSource(unittest.TestCase):
     """验证多源解析、/api/source 切换与隐私扫描门禁。"""
+
+    def test_direct_entry_without_endpoint_does_not_hide_proxy_nodes(self):
+        """Verge 混合配置保留普通代理，同时拒绝普通代理缺失端点。"""
+        direct = "  - {name: Direct, type: direct, udp: true}\n"
+        proxies = parse_proxies_from_yaml_text(SAMPLE_YAML + direct)
+        self.assertEqual([node["name"] for node in proxies], ["Sample-HK-01", "Sample-JP-02"])
+        with self.assertRaisesRegex(ValueError, "第 4 个代理节点的 server 字段无效"):
+            parse_proxies_from_yaml_text(SAMPLE_YAML + direct + "  - {name: Incomplete, type: http}\n")
+        with self.assertRaisesRegex(ValueError, "没有代理节点"):
+            parse_proxies_from_yaml_text("proxies:\n" + direct)
 
     def test_parse_yaml_and_url_validation(self):
         proxies = parse_proxies_from_yaml_text(SAMPLE_YAML)
@@ -116,24 +126,30 @@ class TestStep04OpenSource(unittest.TestCase):
             finally:
                 shutdown_server(server)
 
-    def test_privacy_scanner_gate(self):
+    def test_public_yaml_error_does_not_expose_source(self):
+        marker = "synthetic-credential-do-not-display"
+        malformed = f"proxies:\n  - [{marker}, *unknown]\n"
+        with self.assertRaises(ValueError) as exc:
+            parse_proxies_from_yaml_text(malformed)
+        self.assertIn("第 2 行", str(exc.exception))
+        self.assertNotIn(marker, str(exc.exception))
+
+        manager = SpeedtestSessionManager()
+        server = create_server(port=0, manager=manager)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         try:
-            from step04_export_oss import scan_privacy_issues
-        except ImportError:
-            self.skipTest("step04_export_oss 仅在开发仓运行，净室包中跳过")
-
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            clean_file = os.path.join(tmp_dir, "clean.py")
-            with open(clean_file, "w", encoding="utf-8") as f:
-                f.write("print('hello world')\n")
-            self.assertEqual(scan_privacy_issues(tmp_dir), [])
-
-            leaky_file = os.path.join(tmp_dir, "leaky.txt")
-            sample_leaky = "path = C:\\" + "Users\\alice\\secret\n"
-            with open(leaky_file, "w", encoding="utf-8") as f:
-                f.write(sample_leaky)
-            issues = scan_privacy_issues(tmp_dir)
-            self.assertTrue(any("绝对路径" in item for item in issues))
+            with requests.Session() as session:
+                session.trust_env = False
+                reply = session.post(f"http://127.0.0.1:{port}/api/source",
+                                     json={"type": "yaml", "content": malformed}, timeout=3)
+                self.assertEqual(reply.status_code, 400)
+                self.assertNotIn(marker, reply.text)
+                self.assertIn("YAML 解析失败", reply.json()["error"])
+        finally:
+            shutdown_server(server)
+            thread.join(timeout=3)
 
 
 if __name__ == "__main__":
